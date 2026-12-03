@@ -1,3 +1,25 @@
+"""
+Arteca DataPort - Customer Data Conversion Utility
+====================================================
+
+Converts customer spreadsheets (.xlsx, .xls, .csv) into a standardized,
+import-ready CSV file (output/customers_import.csv) with a 22-column schema.
+
+Features:
+- Multi-format input with automatic encoding detection
+- Smart header detection (scans first 15 rows for Client/Phone Numbers/Billing Address)
+- Name cleaning: strips status/policy tags (SEE NOTES, CANCELLED, EXPIRED, etc.)
+- Name splitting: parses into Name, First Name, Last Name with "Last, First" support
+- Prefix artifact stripping: removes leading artifacts from surnames (dARGUETA, DEBENITEZ, /ARGUETA)
+- US address parsing: splits single-line addresses into Address, City, State, Zip
+- Contact extraction: up to 4 phones and 2 emails per record
+- Fuzzy deduplication: merges duplicates by normalized name with token-order independence
+- Handles spelling variations (INEZ/INES, PH/F) and middle initials
+
+Author: Kaléin Tamaríz
+Tested on: Ubuntu 24.04.5 LTS
+"""
+
 import csv
 import re
 import warnings
@@ -6,11 +28,13 @@ import pandas as pd
 
 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
 
+# Base directory and I/O paths
 BASE_DIR = Path(__file__).resolve().parent
 INPUT_DIR = BASE_DIR / "input"
 OUTPUT_FILE = BASE_DIR / "output" / "customers_import.csv"
 SUPPORTED_EXTENSIONS = {".xlsx", ".xls", ".csv"}
 
+# Target output schema (22 columns)
 TARGET_COLUMNS = [
     "Name", "First Name", "Last Name", "Business Name",
     "Address", "City", "State", "Zip", "Language",
@@ -20,6 +44,7 @@ TARGET_COLUMNS = [
     "Email address 1", "Email address 2",
 ]
 
+# US state mapping: full name -> 2-letter postal code
 US_STATES = {
     "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR",
     "CALIFORNIA": "CA", "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE",
@@ -36,10 +61,12 @@ US_STATES = {
     "WISCONSIN": "WI", "WYOMING": "WY", "DISTRICT OF COLUMBIA": "DC",
 }
 
+# Regex pattern matching any US state name or abbreviation (longest first for greediness)
 STATE_PATTERN = "|".join(
     sorted(list(US_STATES.keys()) + list(US_STATES.values()), key=len, reverse=True)
 )
 
+# Matches street address up to city boundary (street suffix + optional unit/apt + space)
 STREET_END_RE = re.compile(
     r"(?:.*\b(?:ST|AVE|RD|DR|LN|BLVD|CT|CIR|WAY|PL|PKWY|HWY|TRL|LOOP|TRLR|"
     r"APT|UNIT|STE|SUITE|LOT|BLDG|FL|RM|BSMT)\b(?:\s+#?[A-Za-z0-9-]+)?|"
@@ -47,6 +74,7 @@ STREET_END_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches strings that END with a street suffix (no city follows)
 STREET_SUFFIX_ONLY_RE = re.compile(
     r"(?:.*\b(?:ST|AVE|RD|DR|LN|BLVD|CT|CIR|WAY|PL|PKWY|HWY|TRL|LOOP|TRLR|"
     r"APT|UNIT|STE|SUITE|LOT|BLDG|FL|RM|BSMT)\b|"
@@ -57,13 +85,67 @@ STREET_SUFFIX_ONLY_RE = re.compile(
 
 
 def _clean_cell(val: object) -> str:
-    """Safely converts a cell or duplicate-column Series into a trimmed string."""
+    """
+    Safely converts a cell or duplicate-column Series into a trimmed string.
+
+    Handles pandas Series (from duplicate columns), None, NaN, and "nan" strings.
+    Returns empty string for any null/empty input.
+    """
     if isinstance(val, pd.Series):
         return " ".join(part for part in (_clean_cell(v) for v in val) if part)
     if val is None or bool(pd.isna(val)):
         return ""
     text = str(val).strip()
     return "" if text.lower() == "nan" else text
+
+
+def _read_csv_raw(path: Path) -> pd.DataFrame:
+    """
+    Reads a CSV into a headerless DataFrame, tolerating ragged banner rows and encodings.
+
+    Tries encodings in order: utf-8-sig, cp1252, latin-1.
+    Returns empty DataFrame if file has no rows.
+    Raises ValueError if all encodings fail.
+    """
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            with path.open("r", encoding=encoding, newline="") as fh:
+                rows = list(csv.reader(fh))
+            return pd.DataFrame(rows, dtype=object) if rows else pd.DataFrame()
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Unable to decode CSV file with supported encodings: {path}")
+
+
+def load_customers_file(path: Path) -> pd.DataFrame:
+    """
+    Loads an Excel or CSV file in Customers.xlsx format and locates the header row.
+
+    Scans first 15 rows for columns containing 'client' AND ('phone numbers' OR 'billing address').
+    Returns DataFrame with data rows only (header row becomes column names).
+    Skips entirely empty files.
+    """
+    if path.suffix.lower() in {".xlsx", ".xls"}:
+        raw = pd.read_excel(path, header=None, dtype=str)
+    else:
+        raw = _read_csv_raw(path)
+
+    if raw.empty:
+        return pd.DataFrame()
+
+    header_idx = 0
+    for idx in range(min(15, len(raw))):
+        vals = {str(v).strip().lower() for v in raw.iloc[idx].dropna()}
+        if "client" in vals and ("phone numbers" in vals or "billing address" in vals):
+            header_idx = idx
+            break
+
+    df = raw.iloc[header_idx + 1:].copy()
+    df.columns = [
+        str(c).strip() if pd.notna(c) else f"Unnamed_{i}"
+        for i, c in enumerate(raw.iloc[header_idx])
+    ]
+    return df.dropna(how="all").reset_index(drop=True)
 
 
 def _read_csv_raw(path: Path) -> pd.DataFrame:
@@ -104,7 +186,17 @@ def load_customers_file(path: Path) -> pd.DataFrame:
 
 
 def _strip_prefix_artifacts(text: str) -> str:
-    """Remove leading prefix artifacts like 'd', '/', '//', 'de', etc. from names."""
+    """
+    Remove leading prefix artifacts from surname tokens.
+
+    Handles patterns commonly found in messy data exports:
+    - Single lowercase letter before uppercase: "dARGUETA" -> "ARGUETA"
+    - Single letter + space: "d ARGUETA" -> "ARGUETA"
+    - Leading punctuation: "/ARGUETA", "//ARGUETA", "_ARGUETA", "-ARGUETA" -> "ARGUETA"
+    - Spanish "de" prefix: "de BENITEZ", "DE BENITEZ" -> "BENITEZ"
+
+    Used during initial name cleaning and fuzzy key generation (on last token only).
+    """
     # Remove leading single lowercase letter followed by uppercase (e.g., "dARGUETA" -> "ARGUETA")
     # Only matches lowercase to avoid matching first letter of normal names like "GLENDA"
     text = re.sub(r"^[a-z](?=[A-Z])", "", text)
@@ -118,7 +210,15 @@ def _strip_prefix_artifacts(text: str) -> str:
 
 
 def _strip_embedded_status_tags(text: str) -> str:
-    """Remove status tags embedded anywhere in the name (not just at start)."""
+    """
+    Remove status/policy tags embedded anywhere in the name string.
+
+    Removes (case-insensitive):
+    - cancelled, canceled, cancleed, cancelacion
+    - expired, inactive, do not use
+
+    Cleans up resulting extra whitespace and trailing punctuation.
+    """
     # Remove 'cancelled', 'canceled', 'cancleed', 'cancelacion', etc. anywhere
     # Match as whole words OR attached to other words (embedded)
     text = re.sub(r"cancel(?:led|ed|l|acion)?", "", text, flags=re.IGNORECASE)
@@ -130,19 +230,37 @@ def _strip_embedded_status_tags(text: str) -> str:
 
 
 def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[str, str, str]:
-    """Cleans status/policy tags and parses into (Name, First Name, Last Name)."""
+    """
+    Cleans status/policy tags and parses into (Name, First Name, Last Name).
+
+    Processing pipeline:
+    1. Extract text from cell/Series, fallback to 'Full Name' column
+    2. Reject non-name lines (all punctuation, day-of-week headers)
+    3. Strip leading "SEE NOTES", "READ NOTES" markers
+    4. Strip leading status tags: CANCELLED, EXPIRED, INACTIVE, DO NOT USE
+    5. Strip embedded status tags anywhere in string
+    6. Strip leading digits (e.g., "123 SMITH")
+    7. Split on first "-" and take left portion (handles "SMITH - NOTES")
+    8. Parse "Last, First" or "First Last" format
+    9. Strip prefix artifacts from last name (dARGUETA, DEBENITEZ, etc.)
+
+    Returns: (full_name, first_name, last_name) - all empty strings if unparseable.
+    """
     text = _clean_cell(raw_name)
     if not text:
         text = _clean_cell(fallback_full)
     if not text:
         return "", "", ""
 
+    # Reject lines that are clearly not names
     if re.fullmatch(r"[\W_]+", text):
         return "", "", ""
     if re.match(r"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),", text, re.IGNORECASE):
         return "", "", ""
 
+    # Strip leading annotation markers: "!! SEE NOTES !!", "*** READ NOTE ***", etc.
     text = re.sub(r"^(?:[!*\s]+(?:SEE|READ)\s+NOTES?[!*\s]*)+", "", text, flags=re.IGNORECASE)
+    # Strip leading status tags: "CANCELLED -", "EXPIRED -", "INACTIVE", "DO NOT USE"
     text = re.sub(
         r"^(?:[\s-]*(?:cancel(?:led|ed|l|acion)?|expired|inactive|do\s+not\s+use)[\s-]*)+",
         "",
@@ -151,9 +269,11 @@ def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[
     )
     # Also strip embedded status tags anywhere in the string
     text = _strip_embedded_status_tags(text)
+    # Strip leading digits (e.g., "123 SMITH JOHN")
     text = re.sub(r"^\d+[\s-]*", "", text)
     text = text.strip(" -*")
 
+    # Handle "SMITH - SEE NOTES" format: take portion before first dash
     if "-" in text:
         text = text.split("-", 1)[0].strip()
 
@@ -161,12 +281,14 @@ def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[
     if not text:
         return "", "", ""
 
+    # "Last, First [Middle]" format
     if "," in text:
         last_name, first_name = [p.strip() for p in text.split(",", 1)]
         # Strip prefix artifacts from last name
         last_name = _strip_prefix_artifacts(last_name)
         return f"{first_name} {last_name}".strip(), first_name, last_name
 
+    # "First [Middle] Last" format (last name is first token in source data)
     tokens = text.split()
     if len(tokens) == 1:
         token = _strip_prefix_artifacts(tokens[0])
@@ -180,9 +302,20 @@ def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[
 def _generate_fuzzy_key(name: str) -> str:
     """
     Generate a normalized key for fuzzy matching of customer names.
-    Handles: middle initials, extra spaces, common spelling variations, token order,
-    and prefix artifacts on LAST NAME only (e.g., "dARGUETA", "DBENITEZ", "/ARGUETA").
-    Assumes name format is "First [Middle] Last".
+
+    Normalization steps:
+    1. Uppercase and trim
+    2. Spelling variations: INEZ -> INES, PH -> F (e.g., STEPHEN -> STEFEN)
+    3. Tokenize by whitespace
+    4. Strip prefix artifacts from LAST token only (surname):
+       - Leading punctuation: /, \\, _, -
+       - Leading "DE" (DEBENITEZ -> BENITEZ)
+       - Leading single 'D' before uppercase (DBENITEZ -> BENITEZ)
+    5. Remove single-letter tokens (middle initials: J, G, A)
+    6. Sort tokens alphabetically (handles token order: "SMITH JOHN" == "JOHN SMITH")
+    7. Join with single space
+
+    Assumes name format is "First [Middle] Last" (standardized by clean_and_split_name).
     """
     if not name:
         return ""
@@ -203,10 +336,8 @@ def _generate_fuzzy_key(name: str) -> str:
     last_token = tokens[-1]
     # Remove leading punctuation: /, //, _, -
     last_token = re.sub(r"^[/\\_\-]+", "", last_token)
-    # Remove leading "DE" or "DE" (e.g., "DEBENITEZ" -> "BENITEZ")
+    # Remove leading "DE" (e.g., "DEBENITEZ" -> "BENITEZ")
     last_token = re.sub(r"^DE", "", last_token)
-    # Remove leading single lowercase letter followed by uppercase (e.g., "dARGUETA" -> "ARGUETA")
-    # Note: key is already uppercase, so this would be a single letter artifact that survived
     # Remove leading single uppercase 'D' followed by uppercase (specific artifact: "DBENITEZ" -> "BENITEZ")
     last_token = re.sub(r"^D(?=[A-Z])", "", last_token)
     tokens[-1] = last_token
@@ -227,7 +358,12 @@ def _generate_fuzzy_key(name: str) -> str:
 def _fuzzy_group_names(names: list[str], threshold: float = 0.9) -> dict[str, list[str]]:
     """
     Group names by fuzzy key, then further merge very similar names within each group.
-    Returns mapping from canonical name to list of variant names.
+
+    Two-pass approach:
+    1. Primary grouping by fuzzy key (handles middle initials, token order, spelling variants)
+    2. Within each fuzzy-key group, pick shortest/most-frequent name as canonical
+
+    Returns mapping from canonical name -> list of variant names.
     """
     # First pass: group by fuzzy key
     key_to_names = {}
@@ -238,7 +374,6 @@ def _fuzzy_group_names(names: list[str], threshold: float = 0.9) -> dict[str, li
         key_to_names[key].append(name)
 
     # Second pass: within each fuzzy-key group, merge near-duplicates
-    # using token-based similarity (Jaccard on tokens)
     final_groups = {}
 
     for key, variants in key_to_names.items():
@@ -255,20 +390,36 @@ def _fuzzy_group_names(names: list[str], threshold: float = 0.9) -> dict[str, li
 
 
 def parse_address(raw_addr: object) -> tuple[str, str, str, str]:
-    """Splits a single-line US address into (Address, City, State, Zip)."""
+    """
+    Splits a single-line US address into (Address, City, State, Zip).
+
+    Parsing strategy:
+    1. Extract trailing ZIP code (5 or 5-4 digits)
+    2. Extract trailing state (full name or 2-letter code, case-insensitive)
+    3. Split remainder into street + city:
+       - If comma present: split on last comma
+       - Else if ends with street suffix: entire string is street
+       - Else: use STREET_END_RE to find street suffix boundary
+       - Fallback: split on last space
+
+    Returns: (street_address, city, state_2letter, zip_code)
+    """
     text = _clean_cell(raw_addr)
     if not text:
         return "", "", "", ""
 
+    # Normalize whitespace, fix missing space between number and state (e.g., "123 MainSt TX")
     text = re.sub(r"\s+", " ", text.replace("\n", " ")).strip()
     text = re.sub(r"(\d)([A-Z][a-z])", r"\1 \2", text)
 
+    # Extract ZIP from end
     zip_code = ""
     zip_m = re.search(r"\b(\d{5}(?:-\d{4})?)-?\s*$", text)
     if zip_m:
         zip_code = zip_m.group(1)
         text = text[:zip_m.start()].strip(" ,")
 
+    # Extract state from end
     state = ""
     state_m = re.search(rf"(?:[,\s]+|^)({STATE_PATTERN})\s*$", text, re.IGNORECASE)
     if state_m:
@@ -276,11 +427,13 @@ def parse_address(raw_addr: object) -> tuple[str, str, str, str]:
         state = US_STATES.get(raw_state, raw_state)
         text = text[:state_m.start()].strip(" ,")
 
+    # Remaining text is street + city
     street, city = text, ""
     if state or zip_code:
         if "," in text:
             street, city = [p.strip() for p in text.rsplit(",", 1)]
         elif STREET_SUFFIX_ONLY_RE.match(text):
+            # Entire string is a street address (no city)
             street, city = text, ""
         else:
             m = STREET_END_RE.match(text)
@@ -288,6 +441,7 @@ def parse_address(raw_addr: object) -> tuple[str, str, str, str]:
                 street = text[:m.end()].strip()
                 city = text[m.end():].strip()
             else:
+                # Fallback: split on last space
                 parts = text.rsplit(" ", 1)
                 if len(parts) == 2:
                     street, city = parts[0].strip(), parts[1].strip()
@@ -296,6 +450,13 @@ def parse_address(raw_addr: object) -> tuple[str, str, str, str]:
 
 
 def extract_phones(val: object) -> list[str]:
+    """
+    Extract up to 4 unique 10-digit US phone numbers from text.
+
+    Handles formats: (555) 123-4567, 555-123-4567, 555.123.4567, 5551234567,
+    +1 555 123 4567, 1-555-123-4567
+    Strips country code '1' if present. Returns digits only (10 chars).
+    """
     text = _clean_cell(val)
     if not text:
         return []
@@ -310,6 +471,11 @@ def extract_phones(val: object) -> list[str]:
 
 
 def extract_emails(val: object) -> list[str]:
+    """
+    Extract up to 2 unique email addresses from text (case-insensitive dedup).
+
+    Matches standard email pattern: local@domain.tld
+    """
     text = _clean_cell(val)
     if not text:
         return []
@@ -322,6 +488,20 @@ def extract_emails(val: object) -> list[str]:
 
 
 def parse_file_to_rows(path: Path) -> list[dict]:
+    """
+    Parse a customer file into a list of standardized row dictionaries.
+
+    Workflow:
+    1. Load file and detect header row (load_customers_file)
+    2. Map columns case-insensitively
+    3. For each row:
+       - Clean and split name (Client -> Name, First, Last; fallback to Full Name)
+       - Parse address (Billing Address preferred, Shipping Address fallback)
+       - Extract phones (Phone Numbers column) and emails (Email column)
+       - Build row with 22-column target schema
+
+    Skips rows with empty names. Returns list of dicts matching TARGET_COLUMNS.
+    """
     df = load_customers_file(path)
     if df.empty:
         return []
@@ -376,7 +556,28 @@ def parse_file_to_rows(path: Path) -> list[dict]:
 
 
 def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
-    """Merges duplicate customers by fuzzy-matched Name, keeping unique phones/emails and best address."""
+    """
+    Merge duplicate customers by fuzzy-matched Name, keeping unique phones/emails and best address.
+
+    Algorithm:
+    1. Generate fuzzy key for each name (_generate_fuzzy_key handles:
+       - Middle initials removal
+       - Token order independence (sorts tokens)
+       - Spelling variations: INEZ/INES, PH/F
+       - Prefix artifact stripping on surname: dARGUETA, DEBENITEZ, /ARGUETA
+    2. Group records by fuzzy key
+    3. Within each fuzzy group:
+       - Sub-group by exact name
+       - If single exact name: merge all records
+       - If multiple similar names: merge all into one (most complete as base)
+    4. For each merged group:
+       - Combine unique phones (max 4) preserving order of appearance
+       - Combine unique emails (max 2, case-insensitive)
+       - Pick best address (most complete fields, then longest street)
+    5. Return deduplicated DataFrame with TARGET_COLUMNS schema
+
+    Completeness score = address fields filled + phone fields filled + email fields filled
+    """
     if df.empty:
         return pd.DataFrame(columns=TARGET_COLUMNS)
 
@@ -415,37 +616,32 @@ def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
                 name_to_records[name] = []
             name_to_records[name].append(rec)
 
+        # Completeness scoring function: address fields + phones + emails
+        def completeness(r):
+            addr_score = sum(1 for c in addr_cols if r.get(c))
+            phone_score = sum(1 for c in ["Phone1", "Phone2", "Phone3", "Phone4"] if r.get(c))
+            email_score = sum(1 for c in ["Email address 1", "Email address 2"] if r.get(c))
+            return addr_score + phone_score + email_score
+
         # If only one unique name in this fuzzy group, merge them
         if len(name_to_records) == 1:
             name = list(name_to_records.keys())[0]
             records = name_to_records[name]
             # Pick base as the most complete record
-            def completeness(r):
-                addr_score = sum(1 for c in addr_cols if r.get(c))
-                phone_score = sum(1 for c in ["Phone1", "Phone2", "Phone3", "Phone4"] if r.get(c))
-                email_score = sum(1 for c in ["Email address 1", "Email address 2"] if r.get(c))
-                return addr_score + phone_score + email_score
             records_sorted = sorted(records, key=completeness, reverse=True)
             base = records_sorted[0].copy()
         else:
-            # Multiple similar names - merge all into one using the most common/complete as base
-            # Pick base as the record with most complete info
+            # Multiple similar names - merge all into one using the most complete as base
             all_records = []
             for recs in name_to_records.values():
                 all_records.extend(recs)
 
             # Sort by completeness (address + phones + emails)
-            def completeness(r):
-                addr_score = sum(1 for c in addr_cols if r.get(c))
-                phone_score = sum(1 for c in ["Phone1", "Phone2", "Phone3", "Phone4"] if r.get(c))
-                email_score = sum(1 for c in ["Email address 1", "Email address 2"] if r.get(c))
-                return addr_score + phone_score + email_score
-
             all_records.sort(key=completeness, reverse=True)
             base = all_records[0].copy()
             records = all_records
 
-        # Merge phones across all records in this fuzzy group
+        # Merge phones across all records in this fuzzy group (unique, preserve order)
         phones = []
         for rec in records:
             for col in ["Phone1", "Phone2", "Phone3", "Phone4"]:
@@ -453,7 +649,7 @@ def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
                 if val and val not in phones:
                     phones.append(val)
 
-        # Merge emails across all records
+        # Merge emails across all records (unique, case-insensitive)
         emails = []
         seen_emails_lower = set()
         for rec in records:
@@ -463,7 +659,7 @@ def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
                     seen_emails_lower.add(val.lower())
                     emails.append(val)
 
-        # Pick best address
+        # Pick best address: most fields filled, then longest street string
         best_addr_row = max(
             records,
             key=lambda r: (sum(1 for c in addr_cols if r.get(c)), len(str(r.get("Address") or ""))),
@@ -471,7 +667,7 @@ def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
         for c in addr_cols:
             base[c] = best_addr_row.get(c, "")
 
-        # Assign merged phones/emails
+        # Assign merged phones/emails (up to schema limits)
         for i in range(4):
             base[f"Phone{i+1}"] = phones[i] if i < len(phones) else ""
         for i in range(2):
@@ -492,6 +688,20 @@ def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main() -> None:
+    """
+    Main entry point: process all customer files in input/ directory.
+
+    Workflow:
+    1. Ensure input/ and output/ directories exist
+    2. Find all supported files (.xlsx, .xls, .csv) in input/, skipping Excel lock files (~$*)
+    3. For each file:
+       - Parse rows (parse_file_to_rows)
+       - Log row count or error
+    4. Combine all rows into DataFrame
+    5. Deduplicate by fuzzy-matched name (deduplicate_customers)
+    6. Write 22-column CSV to output/customers_import.csv
+    7. Print summary: files processed, raw rows, unique customers
+    """
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
 
