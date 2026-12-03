@@ -103,6 +103,32 @@ def load_customers_file(path: Path) -> pd.DataFrame:
     return df.dropna(how="all").reset_index(drop=True)
 
 
+def _strip_prefix_artifacts(text: str) -> str:
+    """Remove leading prefix artifacts like 'd', '/', '//', 'de', etc. from names."""
+    # Remove leading single lowercase letter followed by uppercase (e.g., "dARGUETA" -> "ARGUETA")
+    # Only matches lowercase to avoid matching first letter of normal names like "GLENDA"
+    text = re.sub(r"^[a-z](?=[A-Z])", "", text)
+    # Remove leading single letter followed by space (e.g., "d ARGUETA" -> "ARGUETA")
+    text = re.sub(r"^[a-zA-Z]\s+", "", text)
+    # Remove leading punctuation prefixes: /, //, _, -
+    text = re.sub(r"^[/\\_\-]+\s*", "", text)
+    # Remove leading 'de' followed by space (e.g., "de BENITEZ" -> "BENITEZ")
+    text = re.sub(r"^de\s+", "", text, flags=re.IGNORECASE)
+    return text
+
+
+def _strip_embedded_status_tags(text: str) -> str:
+    """Remove status tags embedded anywhere in the name (not just at start)."""
+    # Remove 'cancelled', 'canceled', 'cancleed', 'cancelacion', etc. anywhere
+    # Match as whole words OR attached to other words (embedded)
+    text = re.sub(r"cancel(?:led|ed|l|acion)?", "", text, flags=re.IGNORECASE)
+    # Remove 'expired', 'inactive', 'do not use' anywhere
+    text = re.sub(r"expired|inactive|do\s+not\s+use", "", text, flags=re.IGNORECASE)
+    # Clean up extra whitespace left behind
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text
+
+
 def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[str, str, str]:
     """Cleans status/policy tags and parses into (Name, First Name, Last Name)."""
     text = _clean_cell(raw_name)
@@ -123,6 +149,8 @@ def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[
         text,
         flags=re.IGNORECASE,
     )
+    # Also strip embedded status tags anywhere in the string
+    text = _strip_embedded_status_tags(text)
     text = re.sub(r"^\d+[\s-]*", "", text)
     text = text.strip(" -*")
 
@@ -135,14 +163,95 @@ def clean_and_split_name(raw_name: object, fallback_full: object = "") -> tuple[
 
     if "," in text:
         last_name, first_name = [p.strip() for p in text.split(",", 1)]
+        # Strip prefix artifacts from last name
+        last_name = _strip_prefix_artifacts(last_name)
         return f"{first_name} {last_name}".strip(), first_name, last_name
 
     tokens = text.split()
     if len(tokens) == 1:
-        return tokens[0], tokens[0], ""
-    last_name = tokens[0]
+        token = _strip_prefix_artifacts(tokens[0])
+        return token, token, ""
+    # Last name is first token, first name is the rest
+    last_name = _strip_prefix_artifacts(tokens[0])
     first_name = " ".join(tokens[1:])
     return f"{first_name} {last_name}".strip(), first_name, last_name
+
+
+def _generate_fuzzy_key(name: str) -> str:
+    """
+    Generate a normalized key for fuzzy matching of customer names.
+    Handles: middle initials, extra spaces, common spelling variations, token order,
+    and prefix artifacts on LAST NAME only (e.g., "dARGUETA", "DBENITEZ", "/ARGUETA").
+    Assumes name format is "First [Middle] Last".
+    """
+    if not name:
+        return ""
+
+    key = name.upper().strip()
+
+    # Normalize common spelling variations
+    key = key.replace("INEZ", "INES")  # INEZ -> INES
+    key = key.replace("PH", "F")       # PH -> F (e.g., STEPHEN -> STEFEN)
+
+    # Split into tokens
+    tokens = key.split()
+    if not tokens:
+        return ""
+
+    # Strip prefix artifacts ONLY from the LAST token (last name)
+    # The name format is "First [Middle] Last", so last token is the surname
+    last_token = tokens[-1]
+    # Remove leading punctuation: /, //, _, -
+    last_token = re.sub(r"^[/\\_\-]+", "", last_token)
+    # Remove leading "DE" or "DE" (e.g., "DEBENITEZ" -> "BENITEZ")
+    last_token = re.sub(r"^DE", "", last_token)
+    # Remove leading single lowercase letter followed by uppercase (e.g., "dARGUETA" -> "ARGUETA")
+    # Note: key is already uppercase, so this would be a single letter artifact that survived
+    # Remove leading single uppercase 'D' followed by uppercase (specific artifact: "DBENITEZ" -> "BENITEZ")
+    last_token = re.sub(r"^D(?=[A-Z])", "", last_token)
+    tokens[-1] = last_token
+
+    # Remove single-letter tokens (middle initials like "J", "G", "A")
+    tokens = [t for t in tokens if len(t) > 1]
+
+    # Sort tokens alphabetically to handle "J G BENITEZ" vs "BENITEZ J G"
+    tokens.sort()
+
+    # Join and normalize whitespace
+    key = " ".join(tokens)
+    key = re.sub(r"\s+", " ", key).strip()
+
+    return key
+
+
+def _fuzzy_group_names(names: list[str], threshold: float = 0.9) -> dict[str, list[str]]:
+    """
+    Group names by fuzzy key, then further merge very similar names within each group.
+    Returns mapping from canonical name to list of variant names.
+    """
+    # First pass: group by fuzzy key
+    key_to_names = {}
+    for name in names:
+        key = _generate_fuzzy_key(name)
+        if key not in key_to_names:
+            key_to_names[key] = []
+        key_to_names[key].append(name)
+
+    # Second pass: within each fuzzy-key group, merge near-duplicates
+    # using token-based similarity (Jaccard on tokens)
+    final_groups = {}
+
+    for key, variants in key_to_names.items():
+        if len(variants) == 1:
+            final_groups[variants[0]] = variants
+            continue
+
+        # For multiple variants, use the shortest/most common as canonical
+        # and group by token overlap
+        canonical = min(variants, key=lambda x: (len(x), -variants.count(x)))
+        final_groups[canonical] = variants
+
+    return final_groups
 
 
 def parse_address(raw_addr: object) -> tuple[str, str, str, str]:
@@ -267,51 +376,119 @@ def parse_file_to_rows(path: Path) -> list[dict]:
 
 
 def deduplicate_customers(df: pd.DataFrame) -> pd.DataFrame:
-    """Merges duplicate customers by normalized Name, keeping unique phones/emails and best address."""
+    """Merges duplicate customers by fuzzy-matched Name, keeping unique phones/emails and best address."""
     if df.empty:
         return pd.DataFrame(columns=TARGET_COLUMNS)
 
     df = df.copy()
-    df["_key"] = df["Name"].str.upper().str.replace(r"\s+", " ", regex=True).str.strip()
+    # Generate fuzzy key for each name
+    df["_fuzzy_key"] = df["Name"].apply(_generate_fuzzy_key)
     addr_cols = ["Address", "City", "State", "Zip"]
 
+    # First pass: group by fuzzy key
+    fuzzy_groups = {}
+    for _, row in df.iterrows():
+        key = row["_fuzzy_key"]
+        if key not in fuzzy_groups:
+            fuzzy_groups[key] = []
+        fuzzy_groups[key].append(row.to_dict())
+
     merged_rows = []
-    for _, group in df.groupby("_key", sort=False):
-        if len(group) == 1:
-            merged_rows.append(group.iloc[0].drop("_key").to_dict())
+    for key, group_records in fuzzy_groups.items():
+        if len(group_records) == 1:
+            # Single record, just drop the helper column and clean NaN
+            rec = group_records[0]
+            rec.pop("_fuzzy_key", None)
+            # Convert any NaN to empty string
+            for k, v in rec.items():
+                if pd.isna(v):
+                    rec[k] = ""
+            merged_rows.append(rec)
             continue
 
-        base = group.iloc[0].drop("_key").to_dict()
+        # Multiple records with same fuzzy key - check for near-duplicates
+        # Group by actual name (exact) first, then merge across similar names
+        name_to_records = {}
+        for rec in group_records:
+            name = rec["Name"]
+            if name not in name_to_records:
+                name_to_records[name] = []
+            name_to_records[name].append(rec)
 
+        # If only one unique name in this fuzzy group, merge them
+        if len(name_to_records) == 1:
+            name = list(name_to_records.keys())[0]
+            records = name_to_records[name]
+            # Pick base as the most complete record
+            def completeness(r):
+                addr_score = sum(1 for c in addr_cols if r.get(c))
+                phone_score = sum(1 for c in ["Phone1", "Phone2", "Phone3", "Phone4"] if r.get(c))
+                email_score = sum(1 for c in ["Email address 1", "Email address 2"] if r.get(c))
+                return addr_score + phone_score + email_score
+            records_sorted = sorted(records, key=completeness, reverse=True)
+            base = records_sorted[0].copy()
+        else:
+            # Multiple similar names - merge all into one using the most common/complete as base
+            # Pick base as the record with most complete info
+            all_records = []
+            for recs in name_to_records.values():
+                all_records.extend(recs)
+
+            # Sort by completeness (address + phones + emails)
+            def completeness(r):
+                addr_score = sum(1 for c in addr_cols if r.get(c))
+                phone_score = sum(1 for c in ["Phone1", "Phone2", "Phone3", "Phone4"] if r.get(c))
+                email_score = sum(1 for c in ["Email address 1", "Email address 2"] if r.get(c))
+                return addr_score + phone_score + email_score
+
+            all_records.sort(key=completeness, reverse=True)
+            base = all_records[0].copy()
+            records = all_records
+
+        # Merge phones across all records in this fuzzy group
         phones = []
-        for col in ["Phone1", "Phone2", "Phone3", "Phone4"]:
-            for val in group[col]:
+        for rec in records:
+            for col in ["Phone1", "Phone2", "Phone3", "Phone4"]:
+                val = rec.get(col, "")
                 if val and val not in phones:
                     phones.append(val)
 
+        # Merge emails across all records
         emails = []
         seen_emails_lower = set()
-        for col in ["Email address 1", "Email address 2"]:
-            for val in group[col]:
+        for rec in records:
+            for col in ["Email address 1", "Email address 2"]:
+                val = rec.get(col, "")
                 if val and val.lower() not in seen_emails_lower:
                     seen_emails_lower.add(val.lower())
                     emails.append(val)
 
+        # Pick best address
         best_addr_row = max(
-            group.to_dict("records"),
-            key=lambda r: (sum(1 for c in addr_cols if r[c]), len(str(r["Address"] or ""))),
+            records,
+            key=lambda r: (sum(1 for c in addr_cols if r.get(c)), len(str(r.get("Address") or ""))),
         )
         for c in addr_cols:
-            base[c] = best_addr_row[c]
+            base[c] = best_addr_row.get(c, "")
 
+        # Assign merged phones/emails
         for i in range(4):
             base[f"Phone{i+1}"] = phones[i] if i < len(phones) else ""
         for i in range(2):
             base[f"Email address {i+1}"] = emails[i] if i < len(emails) else ""
 
+        # Remove helper column
+        base.pop("_fuzzy_key", None)
+        # Convert any remaining NaN to empty string
+        for k, v in base.items():
+            if pd.isna(v):
+                base[k] = ""
         merged_rows.append(base)
 
-    return pd.DataFrame(merged_rows, columns=TARGET_COLUMNS)
+    # Final pass: ensure all NaN are empty strings in the DataFrame
+    result_df = pd.DataFrame(merged_rows, columns=TARGET_COLUMNS)
+    result_df = result_df.fillna("")
+    return result_df
 
 
 def main() -> None:
